@@ -38,12 +38,44 @@ token frames ─► sentence and word times (timing correction, end padding) ─
 | Stage | Code | What it does |
 | --- | --- | --- |
 | Models | `src/ctc/models.ts`, `model-store.ts` | Descriptors (files, hashes, calibration, search n-gram, blank-equivalent tokens), `models pull/list/import`, fp32 and int8. |
-| Emission | `emit.ts`, `acoustic-model.ts`, `windows.ts`, `pcm.ts` | ffmpeg decodes 5-minute chunks; 38 s inference windows with 2 s of context; frames stitched on a 20 ms grid; cached and resumable per chunk. |
+| Emission | `emit.ts`, `listen.ts`, `acoustic-model.ts`, `windows.ts`, `pcm.ts` | ffmpeg decodes 5-minute chunks (`emit.ts`); the model goes through each one (`listen.ts`) in 38 s inference windows with 2 s of context; frames stitched on a 20 ms grid; cached and resumable per chunk. |
 | Emission format | `emissions.ts` | `honomiya.emissions.v1`: blank plus the top 16 classes per frame, int16 milli-nats, about 12 MB per hour. Blank-equivalent classes, such as a word separator, are merged into the blank. |
 | Text | `text.ts`, `numerals.ts`, `alignment/ebook-text.ts` | Tokens are sets of equivalent classes: NFKC, kana scripts, glyph variants, case, diacritic fallback. STAR stands for characters the model lacks. Digits become spoken words (ja kanji, es, en). Ruby readings are kept as alternatives. |
 | Boundary search | `search.ts` | Unique n-grams in both the book and the greedy decode become anchors. A slope-constrained longest chain runs per chapter, and chapters are placed best-first, which handles reordered, missing, unnarrated and multi-track chapters. |
 | Alignment | `viterbi.ts`, `align.ts` | Viterbi runs between thinned anchors, with free edges at chapter boundaries. Not-narrated text is detected and interpolation fills gaps. Cue times get the model's timing correction and 400 ms of end padding. Words tile each sentence. |
-| Publication | `publication.ts` | The manifest is `read-listen.v1`, or `v2` with `--words`; the report gains a `ctc` section. |
+| Publication | `publication.ts`, `manifest.ts` | The manifest is `read-listen.v1`, or `v2` with `--words`; the report gains a `ctc` section. |
+
+## Using it elsewhere
+
+`src/engine.ts` (`honomiya/engine`) is this same pipeline without files,
+processes or an ONNX Runtime of its own, so a browser can run it too. The
+command line is one user of it, and the reader at
+[Natsume-197/reader](https://github.com/Natsume-197/reader) is another. Whoever
+uses it decodes the audio, opens the model and keeps the results:
+
+```ts
+import {
+	acousticModelOf, alignWithCtc, chunkSpan, concatEmissions, ctcManifest,
+	defaultCtcModelForLanguage, extractHtmlSentences, listenToChunk, planListening,
+} from "honomiya/engine";
+
+const plan = planListening(descriptor, durationMs);
+// Chunks do not depend on each other: any order, and several at once.
+for (const chunk of plan.chunks) {
+	const pcm = await decode(chunkSpan(plan, chunk)); // mono, 16 kHz
+	parts.push((await listenToChunk({ descriptor, vocabulary, model, plan, chunk, pcm, source })).emissions);
+}
+const { cues } = alignWithCtc(sentences, [concatEmissions(parts)], { locale: "ja" });
+const manifest = ctcManifest({ cues, tracks, ebook, audioFiles, words: true, now: new Date() });
+```
+
+`bun run build:engine` packs only that entry as `dist/honomiya-engine-<version>.tgz`
+(about 45 KB, depending on cheerio and zod), and fails if anything that is not in
+a browser gets into it. To release a version, raise the one in `package.json`,
+and publish the file in a GitHub release named `engine-v<version>`.
+
+A web page cannot download the models from the GitHub release, which sends no
+CORS headers: it has to serve them itself.
 
 ## Using it
 

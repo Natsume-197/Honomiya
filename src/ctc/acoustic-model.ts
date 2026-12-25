@@ -82,32 +82,64 @@ export async function openOnnxAcousticModel(
 		descriptor.input === "features" && options.frontendPath
 			? await ort.InferenceSession.create(options.frontendPath, sessionOptions)
 			: undefined;
+	return acousticModelOf({ session, frontend, Tensor: ort.Tensor, descriptor, name: modelPath });
+}
+
+interface OnnxTensor {
+	readonly type: string;
+	readonly dims: readonly number[];
+	readonly data: unknown;
+}
+
+/** What is used of a session, the same in every ONNX Runtime. */
+export interface OnnxSession {
+	readonly inputNames: readonly string[];
+	readonly outputNames: readonly string[];
+	// biome-ignore lint/suspicious/noExplicitAny: each runtime has its own tensors.
+	run(feeds: any): Promise<Record<string, OnnxTensor>>;
+	release(): Promise<void>;
+}
+
+/** Turns a session of any ONNX Runtime into the model that Honomiya listens with. */
+export function acousticModelOf({
+	session,
+	frontend,
+	Tensor,
+	descriptor,
+	name = descriptor.id,
+}: {
+	session: OnnxSession;
+	frontend?: OnnxSession;
+	Tensor: new (type: "float32", data: Float32Array, dims: number[]) => OnnxTensor;
+	descriptor: CtcModelDescriptor;
+	name?: string;
+}): AcousticModel {
 	const inputName = session.inputNames[0];
 	const outputName = session.outputNames[0];
 	if (!inputName || !outputName) {
-		throw new Error(`${modelPath} has no inputs or outputs`);
+		throw new Error(`${name} has no inputs or outputs`);
 	}
 
 	return {
 		async run(samples) {
-			let tensor: InstanceType<typeof ort.Tensor>;
+			let tensor: OnnxTensor;
 			if (frontend) {
 				const features = (
 					await frontend.run({
-						[frontend.inputNames[0] ?? "signal"]: new ort.Tensor("float32", samples, [1, 1, samples.length]),
+						[frontend.inputNames[0] ?? "signal"]: new Tensor("float32", samples, [1, 1, samples.length]),
 					})
 				)[frontend.outputNames[0] ?? "features"];
 				if (!features) throw new Error("The mel frontend returned no features");
-				tensor = features as InstanceType<typeof ort.Tensor>;
+				tensor = features;
 			} else {
 				tensor =
 					descriptor.input === "signal"
-						? new ort.Tensor("float32", samples, [1, 1, samples.length])
-						: new ort.Tensor("float32", normalizeWaveform(samples), [1, samples.length]);
+						? new Tensor("float32", samples, [1, 1, samples.length])
+						: new Tensor("float32", normalizeWaveform(samples), [1, samples.length]);
 			}
 			const output = (await session.run({ [inputName]: tensor }))[outputName];
 			if (!output || output.type !== "float32" || output.dims.length !== 3) {
-				throw new Error(`${modelPath} did not return [batch, frames, classes]`);
+				throw new Error(`${name} did not return [batch, frames, classes]`);
 			}
 			const frames = Number(output.dims[1]);
 			const classes = Number(output.dims[2]);

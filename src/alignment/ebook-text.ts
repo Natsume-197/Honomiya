@@ -224,10 +224,23 @@ export async function extractEbookSentences(
 		);
 	}
 
-	const locale = language ?? document.metadata.language;
+	return extractHtmlSentences(
+		document.content,
+		language ?? document.metadata.language,
+	);
+}
+
+/** The sentences of a book opened by any parser, as long as it gives its HTML. */
+export async function extractHtmlSentences(
+	html: {
+		readonly sections: readonly { id: string }[];
+		openSection(id: string): Promise<{ html: string } | undefined>;
+	},
+	locale: string,
+): Promise<AddressableSentence[]> {
 	const sentences: AddressableSentence[] = [];
-	for (const [sectionIndex, section] of document.content.sections.entries()) {
-		const content = await document.content.openSection(section.id);
+	for (const [sectionIndex, section] of html.sections.entries()) {
+		const content = await html.openSection(section.id);
 		if (!content) continue;
 		sentences.push(
 			...extractSectionSentences(

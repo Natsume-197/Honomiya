@@ -193,6 +193,10 @@ Four threads is the default; on big.LITTLE ARM boards more threads are slower.
 The file keeps the blank score and the 16 best classes per 20 ms frame, about
 12 MiB per hour of audio.
 
+The same engine can be used from another program, also inside a browser, with
+`import { … } from "honomiya/engine"`: see
+[Using it elsewhere](docs/ctc-engine.md#using-it-elsewhere).
+
 ### Validate the result
 
 Validate a generated manifest independently:

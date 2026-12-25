@@ -8,7 +8,6 @@ import {
 import type { TranscriptionProgress } from "../transcription/audio";
 import {
 	type AcousticModel,
-	type AcousticModelOutput,
 	openOnnxAcousticModel,
 } from "./acoustic-model";
 import {
@@ -19,14 +18,19 @@ import {
 	HONOMIYA_EMISSIONS_SCHEMA,
 	SparseEmissionsBuilder,
 } from "./emissions";
+import {
+	chunkSpan,
+	DEFAULT_TOP_K,
+	listenToChunk,
+	planListening,
+	throwIfAborted,
+} from "./listen";
 import type { InstalledCtcModel } from "./model-store";
 import { decodePcm } from "./pcm";
 import { parseVocabularyText } from "./vocabulary";
-import { planInferenceWindows, planTechnicalChunks } from "./windows";
 
 const EMISSION_CACHE_VERSION = "honomiya.emission-cache.v1";
-export const DEFAULT_TOP_K = 16;
-export const DEFAULT_EMIT_CHUNK_MINUTES = 5;
+export { DEFAULT_EMIT_CHUNK_MINUTES, DEFAULT_TOP_K, padFrames } from "./listen";
 
 export function defaultEmitThreads(): number {
 	const available =
@@ -92,43 +96,6 @@ const runtimeDependencies: EmitAudioDependencies = {
 	writeCache: writeBytesAtomically,
 };
 
-/** Frames a model may drop at the end of its input (convolution padding). */
-const MAX_TRAILING_FRAME_SHORTFALL = 2;
-
-/**
- * Some graphs emit one or two frames fewer than samples / samplesPerFrame.
- * Inside a chunk the discarded context absorbs that; at the very end of the
- * audio the last row is repeated instead.
- */
-export function padFrames(
-	output: AcousticModelOutput,
-	expectedFrames: number,
-): AcousticModelOutput {
-	const missing = expectedFrames - output.frames;
-	if (missing <= 0 || missing > MAX_TRAILING_FRAME_SHORTFALL || output.frames === 0) {
-		return output;
-	}
-	const { classes } = output;
-	const padded = new Float32Array(expectedFrames * classes);
-	padded.set(output.logProbabilities.subarray(0, output.frames * classes));
-	const lastRow = output.logProbabilities.subarray(
-		(output.frames - 1) * classes,
-		output.frames * classes,
-	);
-	for (let frame = output.frames; frame < expectedFrames; frame += 1) {
-		padded.set(lastRow, frame * classes);
-	}
-	return { frames: expectedFrames, classes, logProbabilities: padded };
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-	if (signal?.aborted) {
-		const error = new Error("Emission was cancelled");
-		error.name = "AbortError";
-		throw error;
-	}
-}
-
 export async function emitAudio(
 	request: EmitAudioRequest,
 	dependencies: EmitAudioDependencies = runtimeDependencies,
@@ -142,17 +109,8 @@ export async function emitAudio(
 		await dependencies.readVocabulary(request.model.vocabularyPath),
 	);
 	const { samplesPerFrame, sampleRate } = descriptor;
-	const blankEquivalents = (descriptor.blankEquivalents ?? [])
-		.map((token) => vocabulary.tokens.indexOf(token))
-		.filter((classId) => classId >= 0);
-	const frameMs = (samplesPerFrame * 1_000) / sampleRate;
-	const totalFrames = Math.floor(probe.durationMs / frameMs);
-	const contextFrames = Math.round((descriptor.contextSeconds * 1_000) / frameMs);
-	const windowFrames = Math.round((descriptor.windowSeconds * 1_000) / frameMs);
-	const chunkFrames = Math.round(
-		((request.chunkMinutes ?? DEFAULT_EMIT_CHUNK_MINUTES) * 60_000) / frameMs,
-	);
-	const chunks = planTechnicalChunks(totalFrames, chunkFrames, contextFrames);
+	const plan = planListening(descriptor, probe.durationMs, request.chunkMinutes);
+	const { chunks, contextFrames, windowFrames } = plan;
 	const baseHeader = {
 		schema: HONOMIYA_EMISSIONS_SCHEMA,
 		model: {
@@ -187,8 +145,7 @@ export async function emitAudio(
 
 	const decodeChunk = (chunk: (typeof chunks)[number]) =>
 		dependencies.decode(request.audioPath, {
-			startMs: chunk.decodeStartFrame * frameMs,
-			durationMs: (chunk.decodeEndFrame - chunk.decodeStartFrame) * frameMs,
+			...chunkSpan(plan, chunk),
 			sampleRate,
 			signal: request.signal,
 		});
@@ -254,51 +211,25 @@ export async function emitAudio(
 			missingPosition += 1;
 			if (!decoded) throw new Error(`Chunk ${chunk.index} was not decoded`);
 
-			const expectedSamples = (chunk.decodeEndFrame - chunk.decodeStartFrame) * samplesPerFrame;
-			let pcm = decoded;
-			if (pcm.length < expectedSamples) {
-				const padded = new Float32Array(expectedSamples);
-				padded.set(pcm);
-				pcm = padded;
-			}
 			model ??= await dependencies.openModel(request.model, threads);
-			const builder = new SparseEmissionsBuilder(topK, vocabulary.blank, blankEquivalents);
-			const windows = planInferenceWindows({
-				spanStartFrame: chunk.decodeStartFrame,
-				spanSamples: expectedSamples,
-				ownedStartFrame: chunk.ownedStartFrame,
-				ownedEndFrame: chunk.ownedEndFrame,
-				samplesPerFrame,
-				windowFrames,
-				contextFrames,
+			const listened = await listenToChunk({
+				descriptor,
+				vocabulary,
+				model,
+				plan,
+				chunk,
+				pcm: decoded,
+				source: {
+					sha256: request.audioSha256,
+					filename: basename(request.audioPath),
+					durationMs: probe.durationMs,
+				},
+				topK,
+				signal: request.signal,
 			});
-			for (const window of windows) {
-				throwIfAborted(request.signal);
-				const modelStartedAt = performance.now();
-				const output = padFrames(
-					await model.run(pcm.slice(window.startSample, window.endSample)),
-					(window.endSample - window.startSample) / samplesPerFrame,
-				);
-				if (output.classes !== vocabulary.tokens.length) {
-					throw new Error(
-						`Model returned ${output.classes} classes but the vocabulary has ${vocabulary.tokens.length}`,
-					);
-				}
-				const windowStartFrame =
-					chunk.decodeStartFrame + window.startSample / samplesPerFrame;
-				const first = window.ownedStartFrame - windowStartFrame;
-				const end = window.ownedEndFrame - windowStartFrame;
-				if (end > output.frames) {
-					throw new Error(
-						`Model returned ${output.frames} frames for a window that owns frames up to ${end}`,
-					);
-				}
-				const selectStartedAt = performance.now();
-				modelMs += selectStartedAt - modelStartedAt;
-				builder.append(output.logProbabilities, output.classes, first, end);
-				selectMs += performance.now() - selectStartedAt;
-			}
-			const part = builder.build({ ...baseHeader, startFrame: chunk.ownedStartFrame });
+			modelMs += listened.modelMs;
+			selectMs += listened.selectMs;
+			const part = listened.emissions;
 			await dependencies.writeCache(cachePathFor(chunk), encodeEmissions(part));
 			parts.push(part);
 			request.onProgress?.({ ...progressBase, completedChunks: parts.length, state: "completed" });

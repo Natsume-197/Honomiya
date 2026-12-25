@@ -1,18 +1,11 @@
 import { probeAudio } from "../transcription/chunks";
 import { basename } from "node:path";
-import packageJson from "../../package.json" with { type: "json" };
 import { extractEbookSentences } from "../alignment/ebook-text";
 import type {
 	AlignmentExecutionReport,
 	PublicationAlignmentResult,
 } from "../alignment/publication";
 import { TEXT_NORMALIZATION_VERSION } from "../alignment/text";
-import {
-	HONOMIYA_MANIFEST_SCHEMA,
-	HONOMIYA_MANIFEST_V2_SCHEMA,
-	parseHonomiyaManifest,
-	parseHonomiyaManifestV2,
-} from "../artifacts/manifest";
 import type { EbookDocument } from "../ebook-parser/ebook";
 import { openEbookFile } from "../ebook-parser/node";
 import type { AlignOptions } from "../options/align";
@@ -26,6 +19,7 @@ import {
 } from "./align";
 import { type EmitAudioRequest, type EmitAudioResult, emitAudio } from "./emit";
 import { type CtcEmissions, decodeEmissions } from "./emissions";
+import { ctcManifest } from "./manifest";
 import {
 	type CtcPrecision,
 	defaultModelDirectory,
@@ -167,35 +161,17 @@ export async function alignPublicationWithCtc(
 	}
 
 	const header = (tracks[0] as CtcEmissions).header;
-	const manifestBase = {
-		createdAt: dependencies.now().toISOString(),
-		generator: { name: "honomiya" as const, version: packageJson.version },
-		transcription: { origin: "honomiya" as const },
-		sources: {
-			ebook: { sha256: ebookSha256, filename: basename(options.ebookPath) },
-			audioFiles: tracks.map((track, index) => ({
-				index,
-				sha256: audioHashes[index] as string,
-				filename: basename(options.audioPaths[index] ?? `audio-${index}`),
-				durationMs: track.header.sourceDurationMs,
-			})),
-		},
-	};
-	const manifest = options.words
-		? parseHonomiyaManifestV2({
-				...manifestBase,
-				schema: HONOMIYA_MANIFEST_V2_SCHEMA,
-				granularity: "word",
-				cues: aligned.cues.map(({ cue, words }) =>
-					words.length > 0 ? { ...cue, words } : cue,
-				),
-			})
-		: parseHonomiyaManifest({
-				...manifestBase,
-				schema: HONOMIYA_MANIFEST_SCHEMA,
-				granularity: "sentence",
-				cues: aligned.cues.map(({ cue }) => cue),
-			});
+	const manifest = ctcManifest({
+		cues: aligned.cues,
+		tracks,
+		ebook: { sha256: ebookSha256, filename: basename(options.ebookPath) },
+		audioFiles: options.audioPaths.map((path, index) => ({
+			sha256: audioHashes[index] as string,
+			filename: basename(path),
+		})),
+		words: options.words,
+		now: dependencies.now(),
+	});
 	const memory = process.memoryUsage();
 	const report: AlignmentExecutionReport = {
 		algorithm: "honomiya.align.v6",

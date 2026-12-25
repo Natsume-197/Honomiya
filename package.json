@@ -1,6 +1,6 @@
 {
 	"name": "honomiya",
-	"version": "0.2.1",
+	"version": "0.3.0",
 	"description": "Command-line toolkit for synchronizing ebooks with audiobooks.",
 	"private": true,
 	"type": "module",
@@ -9,14 +9,16 @@
 	},
 	"exports": {
 		".": "./src/index.ts",
+		"./engine": "./src/engine.ts",
 		"./manifest": "./src/artifacts/manifest.ts"
 	},
 	"scripts": {
 		"honomiya": "bun run ./src/cli.ts",
 		"build": "bun build ./src/cli.ts --target=bun --outdir=dist --external onnxruntime-node && cp ./src/transcription/providers/local-worker.py ./dist/local-worker.py",
+		"build:engine": "bun run ./scripts/build-engine.ts",
 		"check-types": "tsc --noEmit",
 		"test": "bun test src",
-		"validate": "bun run check-types && bun test src && bun run build"
+		"validate": "bun run check-types && bun test src && bun run build && bun run build:engine"
 	},
 	"dependencies": {
 		"7z-wasm": "^1.2.0",
